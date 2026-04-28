@@ -21,7 +21,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use librqbit_core::hash_id::Id20;
-use librqbit_core::lengths::Lengths;
+use librqbit_core::lengths::{Lengths, ValidPieceIndex};
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
 use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
@@ -260,6 +260,34 @@ impl ManagedTorrent {
                 .get_chunks()
                 .context("error getting chunks")?)),
             _ => bail!("no chunk tracker, torrent neither paused nor live"),
+        }
+    }
+
+    // RS-TORRSERVER: simple public waiter for externally controlled piece priorities.
+    pub async fn wait_until_pieces_available(&self, pieces: &[u32]) -> anyhow::Result<()> {
+        let metadata = self.metadata.load();
+        let metadata = metadata.as_ref().context("torrent is not resolved")?;
+        let pieces: Vec<ValidPieceIndex> = pieces
+            .iter()
+            .copied()
+            .map(|piece| {
+                metadata
+                    .lengths()
+                    .validate_piece_index(piece)
+                    .with_context(|| format!("invalid piece index {piece}"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+
+        loop {
+            let all_available = self.with_chunk_tracker(|ct| {
+                pieces.iter().all(|piece| ct.get_have_pieces().as_slice()[piece.get_usize()])
+            })?;
+
+            if all_available {
+                return Ok(());
+            }
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 

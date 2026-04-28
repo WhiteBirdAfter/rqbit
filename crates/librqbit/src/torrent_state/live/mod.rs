@@ -813,6 +813,11 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    // RS-TORRSERVER: wake piece requesters when external code updates manual piece priorities.
+    pub(crate) fn notify_new_pieces(&self) {
+        self.new_pieces_notify.notify_waiters();
+    }
+
     // If we have all selected pieces but not necessarily all pieces.
     pub(crate) fn is_finished(&self) -> bool {
         self.get_hns().map(|h| h.finished()).unwrap_or_default()
@@ -1402,7 +1407,8 @@ impl PeerHandler {
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,
                     peer_avg_time: self.counters.average_piece_download_time(),
-                    priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
+                    // RS-TORRSERVER: use unified priority source that can be controlled externally.
+                    priority_pieces: self.state.streams.iter_priority_pieces(&self.state.lengths),
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
                     peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
@@ -1411,6 +1417,7 @@ impl PeerHandler {
                             .try_write()
                             .is_some()
                     },
+                    strict_priority_only: self.state.streams.has_manual_streams(),
                 });
 
                 match result {

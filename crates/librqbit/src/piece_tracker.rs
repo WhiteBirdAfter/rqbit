@@ -66,6 +66,8 @@ where
     pub peer_has_piece: P,
     /// Returns true if the piece can be stolen (e.g., not locked for writing).
     pub can_steal: S,
+    /// RS-TORRSERVER: If true, only acquire pieces from the priority list (no fallback to queued pieces, and only steal priority pieces).
+    pub strict_priority_only: bool,
 }
 
 /// Coordinates piece download state.
@@ -120,26 +122,41 @@ impl PieceTracker {
     ///
     /// If `Stolen` is returned, the caller MUST call `peers.on_steal()` to notify
     /// the old peer and update counters.
-    pub fn acquire_piece<I, P, S>(&mut self, mut req: AcquireRequest<I, P, S>) -> AcquireResult
+    pub fn acquire_piece<I, P, S>(&mut self, req: AcquireRequest<I, P, S>) -> AcquireResult
     where
         I: Iterator<Item = ValidPieceIndex>,
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
+        let priority_pieces: Vec<_> = req.priority_pieces.collect();
+
         // 1. Try steal with 10x threshold (very slow peer)
-        if let Some(result) = self.try_steal(&req, 10.0) {
+        if let Some(result) = self.try_steal(
+            req.peer,
+            req.peer_avg_time,
+            &req.peer_has_piece,
+            &req.can_steal,
+            req.strict_priority_only,
+            10.0,
+            &priority_pieces,
+        ) {
             return result;
         }
 
         // 2. Try reserve from priority_pieces then queued pieces
         // First check priority pieces that aren't already downloaded or in-flight
-        for piece in &mut req.priority_pieces {
+        for &piece in &priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
             }
+        }
+
+        if req.strict_priority_only {
+            // RS-TORRSERVER: in strict mode, do not fall back to queued pieces
+            return AcquireResult::NoneAvailable;
         }
 
         // Then check naturally ordered queued pieces
@@ -156,7 +173,15 @@ impl PieceTracker {
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
-        if let Some(result) = self.try_steal(&req, 3.0) {
+        if let Some(result) = self.try_steal(
+            req.peer,
+            req.peer_avg_time,
+            &req.peer_has_piece,
+            &req.can_steal,
+            req.strict_priority_only,
+            3.0,
+            &priority_pieces,
+        ) {
             return result;
         }
 
@@ -177,17 +202,21 @@ impl PieceTracker {
     }
 
     /// Try to steal a piece from a slower peer.
-    fn try_steal<I, P, S>(
+    fn try_steal<P, S>(
         &mut self,
-        req: &AcquireRequest<I, P, S>,
+        peer: PeerHandle,
+        peer_avg_time: Option<Duration>,
+        peer_has_piece: &P,
+        can_steal: &S,
+        strict_priority_only: bool,
         threshold: f64,
+        priority_pieces: &[ValidPieceIndex],
     ) -> Option<AcquireResult>
     where
-        I: Iterator<Item = ValidPieceIndex>,
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
-        let my_avg = req.peer_avg_time?;
+        let my_avg = peer_avg_time?;
         let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
 
         // Find the slowest piece from another peer that exceeds threshold
@@ -195,20 +224,21 @@ impl PieceTracker {
         let (piece, old_peer, _) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer != req.peer)
-            .filter(|(p, _)| (req.peer_has_piece)(**p))
+            .filter(|(_, info)| info.peer != peer)
+            .filter(|(p, _)| (peer_has_piece)(**p))
+            .filter(|(p, _)| !strict_priority_only || priority_pieces.contains(p))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
             .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
             .max_by_key(|(_, _, elapsed)| *elapsed)?;
 
         // Check can_steal (e.g., per_piece_lock)
-        if !(req.can_steal)(piece) {
+        if !(can_steal)(piece) {
             return None;
         }
 
         // Update ownership (piece stays in inflight, just changes owner)
         let info = self.inflight.get_mut(&piece)?;
-        info.peer = req.peer;
+        info.peer = peer;
         info.started = Instant::now();
 
         Some(AcquireResult::Stolen {
@@ -396,6 +426,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true, // Peer has all pieces
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         // Should reserve piece 0 (first in queue)
@@ -429,6 +460,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() >= 2,
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         match result {
@@ -457,6 +489,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         let piece = match result {
@@ -490,6 +523,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         let piece = match result {
@@ -518,6 +552,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |p| p == piece, // Only has the failed piece
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         match result2 {
@@ -547,6 +582,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         }) {
             AcquireResult::Reserved(p) => p,
             _ => panic!("Expected Reserved"),
@@ -559,6 +595,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         }) {
             AcquireResult::Reserved(p) => p,
             _ => panic!("Expected Reserved"),
@@ -573,6 +610,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         }) {
             AcquireResult::Reserved(p) => p,
             _ => panic!("Expected Reserved"),
@@ -612,6 +650,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         });
         tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
@@ -621,6 +660,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         assert_eq!(tracker.inflight_count(), 2);
@@ -638,6 +678,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         // Should get piece 0 again (was requeued)
@@ -676,6 +717,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         // Should get piece 3 (first priority piece)
@@ -702,6 +744,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| false, // Peer has nothing
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         match result {
@@ -750,6 +793,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         }) {
             AcquireResult::Reserved(p) => {
                 assert_eq!(p.get(), 0);
@@ -766,6 +810,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |_| true,
             can_steal: |_| true,
+            strict_priority_only: false,
         }) {
             AcquireResult::Reserved(p) => {
                 assert_eq!(p.get(), 4);
@@ -788,6 +833,7 @@ mod tests {
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4
             can_steal: |_| true,
+            strict_priority_only: false,
         });
 
         // Should steal piece 4 (which peer B has), NOT piece 0 (which peer B doesn't have)

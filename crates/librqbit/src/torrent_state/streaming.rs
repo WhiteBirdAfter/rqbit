@@ -28,6 +28,13 @@ type StreamId = usize;
 // 32 mb lookahead by default.
 const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
 
+// RS-TORRSERVER: explicit piece priorities injected from external HTTP/Axum code.
+struct ManualStreamState {
+    file_id: usize,
+    urgent: Vec<ValidPieceIndex>,
+    lookahead: Vec<ValidPieceIndex>,
+}
+
 struct StreamState {
     file_id: usize,
     file_len: u64,
@@ -55,6 +62,8 @@ impl StreamState {
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
+    // RS-TORRSERVER: custom per-request piece windows controlled by the application.
+    manual_streams: DashMap<StreamId, ManualStreamState>,
 }
 
 impl TorrentStreams {
@@ -70,10 +79,7 @@ impl TorrentStreams {
     }
 
     // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
-    pub(crate) fn iter_next_pieces<'a>(
-        &'a self,
-        lengths: &'a Lengths,
-    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
+    fn collect_builtin_stream_pieces(&self, lengths: &Lengths) -> Vec<ValidPieceIndex> {
         struct Interleave<I> {
             all: VecDeque<I>,
         }
@@ -98,7 +104,70 @@ impl TorrentStreams {
         use rand::seq::SliceRandom;
         all.shuffle(&mut rand::rng());
 
-        Interleave { all: all.into() }
+        Interleave { all: all.into() }.collect()
+    }
+
+    // RS-TORRSERVER: unified priority source. Manual priorities go first, then built-in stream priorities.
+    pub(crate) fn iter_priority_pieces<'a>(
+        &'a self,
+        lengths: &'a Lengths,
+    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
+        let mut pieces = Vec::new();
+
+        for stream in self.manual_streams.iter() {
+            pieces.extend(stream.value().urgent.iter().copied());
+        }
+        for stream in self.manual_streams.iter() {
+            pieces.extend(stream.value().lookahead.iter().copied());
+        }
+
+        pieces.extend(self.collect_builtin_stream_pieces(lengths));
+        pieces.into_iter()
+    }
+
+    // RS-TORRSERVER: create an externally managed priority window.
+    pub(crate) fn create_manual_stream(
+        &self,
+        file_id: usize,
+        urgent: Vec<ValidPieceIndex>,
+        lookahead: Vec<ValidPieceIndex>,
+    ) -> StreamId {
+        let stream_id = self.next_id();
+        self.manual_streams.insert(
+            stream_id,
+            ManualStreamState {
+                file_id,
+                urgent,
+                lookahead,
+            },
+        );
+        stream_id
+    }
+
+    // RS-TORRSERVER: update priority window after seek/range change.
+    pub(crate) fn update_manual_stream(
+        &self,
+        stream_id: StreamId,
+        urgent: Vec<ValidPieceIndex>,
+        lookahead: Vec<ValidPieceIndex>,
+    ) -> anyhow::Result<()> {
+        let mut stream = self
+            .manual_streams
+            .get_mut(&stream_id)
+            .context("manual stream not found")?;
+        stream.urgent = urgent;
+        stream.lookahead = lookahead;
+        Ok(())
+    }
+
+    // RS-TORRSERVER: remove externally managed priority window.
+    pub(crate) fn drop_manual_stream(&self, stream_id: StreamId) -> bool {
+        self.manual_streams.remove(&stream_id).is_some()
+    }
+
+    // RS-TORRSERVER: check if there are any manual streams active
+    pub(crate) fn has_manual_streams(&self) -> bool {
+        !self.manual_streams.is_empty()
     }
 
     pub(crate) fn wake_streams_on_piece_completed(
@@ -126,7 +195,10 @@ impl TorrentStreams {
     }
 
     pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
-        self.streams.iter().map(|s| s.value().file_id)
+        let mut ids = Vec::new();
+        ids.extend(self.streams.iter().map(|s| s.value().file_id));
+        ids.extend(self.manual_streams.iter().map(|s| s.value().file_id));
+        ids.into_iter()
     }
 }
 
@@ -282,6 +354,27 @@ impl Drop for FileStream {
 }
 
 impl ManagedTorrent {
+    // RS-TORRSERVER: convert raw piece ids from the app into validated internal piece ids.
+    fn validate_piece_list(
+        &self,
+        pieces: Vec<u32>,
+    ) -> anyhow::Result<Vec<ValidPieceIndex>> {
+        let metadata = self
+            .metadata
+            .load_full()
+            .context("torrent metadata is not resolved")?;
+
+        pieces
+            .into_iter()
+            .map(|piece| {
+                metadata
+                    .lengths()
+                    .validate_piece_index(piece)
+                    .with_context(|| format!("invalid piece index {piece}"))
+            })
+            .collect()
+    }
+
     fn with_storage_and_file<F, R>(
         &self,
         file_id: usize,
@@ -332,6 +425,60 @@ impl ManagedTorrent {
         // TODO: would be nice to remove locking
         self.with_chunk_tracker(|ct| ct.is_file_finished(&metadata.file_infos[file_id]))
             .unwrap_or(false)
+    }
+
+    // RS-TORRSERVER: public API for external HTTP code to register its own priority pieces.
+    pub fn create_manual_stream(
+        &self,
+        file_id: usize,
+        urgent: Vec<u32>,
+        lookahead: Vec<u32>,
+    ) -> anyhow::Result<usize> {
+        let metadata = self
+            .metadata
+            .load_full()
+            .context("torrent metadata is not resolved")?;
+        metadata.file_infos.get(file_id).context("invalid file")?;
+
+        let urgent = self.validate_piece_list(urgent)?;
+        let lookahead = self.validate_piece_list(lookahead)?;
+        let streams = self.streams()?;
+        let stream_id = streams.create_manual_stream(file_id, urgent, lookahead);
+
+        self.maybe_reconnect_needed_peers_for_file(file_id);
+        if let Some(live) = self.live() {
+            live.notify_new_pieces();
+        }
+
+        Ok(stream_id)
+    }
+
+    // RS-TORRSERVER: public API to move/update priority window after seek/range change.
+    pub fn update_manual_stream(
+        &self,
+        stream_id: usize,
+        urgent: Vec<u32>,
+        lookahead: Vec<u32>,
+    ) -> anyhow::Result<()> {
+        let urgent = self.validate_piece_list(urgent)?;
+        let lookahead = self.validate_piece_list(lookahead)?;
+        let streams = self.streams()?;
+        streams.update_manual_stream(stream_id, urgent, lookahead)?;
+
+        if let Some(live) = self.live() {
+            live.notify_new_pieces();
+        }
+
+        Ok(())
+    }
+
+    // RS-TORRSERVER: public API to clear external priority window.
+    pub fn drop_manual_stream(&self, stream_id: usize) -> anyhow::Result<()> {
+        let streams = self.streams()?;
+        if !streams.drop_manual_stream(stream_id) {
+            anyhow::bail!("manual stream not found");
+        }
+        Ok(())
     }
 
     pub async fn stream(self: Arc<Self>, file_id: usize) -> anyhow::Result<FileStream> {
